@@ -1,11 +1,11 @@
 const express = require('express');
-require('./ivsTokens.cjs')(app);
 const http = require('http');
 const { Server } = require('socket.io');
 const cors = require('cors');
 const fetch = require('node-fetch');
 
 const app = express();
+require('./ivsTokens.cjs')(app);
 app.use(cors());
 
 const server = http.createServer(app);
