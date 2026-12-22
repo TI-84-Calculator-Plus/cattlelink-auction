@@ -5,6 +5,7 @@ const cors = require('cors');
 const fetch = require('node-fetch');
 
 const app = express();
+require('./ivsTokens.cjs')(app);   // IVS stream-token route (GET /api/stream-token)
 app.use(cors());
 
 const server = http.createServer(app);
