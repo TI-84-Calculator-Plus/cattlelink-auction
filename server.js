@@ -61,6 +61,11 @@ function elapsedSinceFirstBid(lot) {
 }
 
 // Called on every accepted bid (and after an admin revoke). minSeconds = optional extra floor.
+// The value a bid tops the clock up to: the admin's custom minimum if one is set, else the automatic curve.
+function currentResetValue(lot) {
+  return lot.customMin ? lot.customMin : resetValueFor(elapsedSinceFirstBid(lot));
+}
+
 function startLotTimer(lotId, minSeconds = 0) {
   const lot = lots[lotId];
   if (!lot) return;
@@ -68,7 +73,7 @@ function startLotTimer(lotId, minSeconds = 0) {
   const now = Date.now();
   if (!lot.biddingStartedAt) lot.biddingStartedAt = now;   // the first bid starts the clock
 
-  const resetTo = resetValueFor((now - lot.biddingStartedAt) / 1000);
+  const resetTo = currentResetValue(lot);
   const onClock = (lot.timerRunning && lot.timerEnd) ? Math.max(0, (lot.timerEnd - now) / 1000) : 0;
   const newRemaining = Math.max(onClock, resetTo, minSeconds);   // top up, never cut
 
@@ -85,7 +90,7 @@ function startLotTimer(lotId, minSeconds = 0) {
 
   lot.timerInterval = setInterval(() => {
     const remaining = Math.max(0, Math.ceil((lot.timerEnd - Date.now()) / 1000));
-    io.emit('timerTick', { lotId, remaining, resetTo: resetValueFor(elapsedSinceFirstBid(lot)) });
+    io.emit('timerTick', { lotId, remaining, resetTo: currentResetValue(lot) });
 
     if (remaining <= 0) {
       clearInterval(lot.timerInterval);
@@ -152,7 +157,7 @@ io.on('connection', (socket) => {
 
     if (lots[lotId].timerRunning && lots[lotId].timerEnd) {
       const remaining = Math.max(0, Math.ceil((lots[lotId].timerEnd - Date.now()) / 1000));
-      socket.emit('timerTick', { lotId, remaining, resetTo: resetValueFor(elapsedSinceFirstBid(lots[lotId])) });
+      socket.emit('timerTick', { lotId, remaining, resetTo: currentResetValue(lots[lotId]) });
       console.log(`Sent timerTick to late joiner: ${remaining}s remaining`);
     }
 
@@ -303,6 +308,7 @@ io.on('connection', (socket) => {
     lots[lotId].timerRunning = false;
     lots[lotId].bidHistory = [];
     lots[lotId].biddingStartedAt = null; // next first bid starts a fresh clock
+    lots[lotId].customMin = null;        // back to the automatic reset curve
     lots[lotId].adminAdjusted = false; // ✅ clear on reset
     console.log(`Broadcasting lotReset for ${lotId}`);
     io.emit('lotReset', { lotId });
@@ -341,9 +347,29 @@ io.on('connection', (socket) => {
 
     // The running interval reads lot.timerEnd on every tick, so changing it is enough.
     lot.timerEnd = Date.now() + secs * 1000;
-    io.emit('timerTick', { lotId, remaining: secs, resetTo: resetValueFor(elapsedSinceFirstBid(lot)) });
+    io.emit('timerTick', { lotId, remaining: secs, resetTo: currentResetValue(lot) });
     io.emit('timerSet', { lotId, seconds: secs });
     console.log(`⏱ Admin set the clock on ${lotId} to ${secs}s`);
+  });
+
+  // Custom minimum from the control panel: every later bid tops the clock up to this many seconds
+  // (replaces the automatic curve). Send 0 / blank to go back to automatic. Cleared when the lot is reset.
+  socket.on('setTimerMin', ({ lotId, seconds }) => {
+    const lot = lots[lotId];
+    if (!lot) return;
+    const secs = (seconds === null || seconds === '' || seconds === undefined) ? 0 : Math.round(Number(seconds));
+
+    if (!Number.isFinite(secs) || secs < 0 || secs > MAX_MANUAL_TIMER_SECONDS) {
+      socket.emit('timerSetRejected', { lotId, message: `Enter 1 to ${MAX_MANUAL_TIMER_SECONDS} seconds (or 0 for automatic)` });
+      return;
+    }
+
+    lot.customMin = secs > 0 ? secs : null;
+    io.emit('timerMinSet', { lotId, seconds: lot.customMin });   // null = automatic
+    if (lot.timerRunning && lot.timerEnd) {   // refresh the "bid guarantees at least N" line on viewers' timers
+      io.emit('timerTick', { lotId, remaining: Math.max(0, Math.ceil((lot.timerEnd - Date.now()) / 1000)), resetTo: currentResetValue(lot) });
+    }
+    console.log(`⏱ Admin set custom minimum on ${lotId}: ${lot.customMin ? lot.customMin + 's' : 'automatic'}`);
   });
 
   // Revoke last bid
