@@ -5,7 +5,6 @@ const cors = require('cors');
 const fetch = require('node-fetch');
 
 const app = express();
-require('./ivsTokens.cjs')(app);
 app.use(cors());
 
 const server = http.createServer(app);
@@ -18,29 +17,74 @@ const io = new Server(server, {
 
 // In-memory lots
 let lots = {
-  lot1: { currentBid: 360, currentBidder: "", currentBidderID: "", status: "closed", timerRunning: false, startingBid: 360, headCount: 55, avgWeight: 625, timerEnd: null, timerInterval: null, bidHistory: [], adminAdjusted: false },
-  
+  lot1: { currentBid: 410, currentBidder: "", currentBidderID: "", status: "closed", timerRunning: false, startingBid: 410, headCount: 85, avgWeight: 625, timerEnd: null, timerInterval: null, bidHistory: [], adminAdjusted: false },
+  lot2: { currentBid: 325, currentBidder: "", currentBidderID: "", status: "closed", timerRunning: false, startingBid: 325, headCount: 74, avgWeight: 750, timerEnd: null, timerInterval: null, bidHistory: [], adminAdjusted: false },
+  lot3: { currentBid: 460, currentBidder: "", currentBidderID: "", status: "closed", timerRunning: false, startingBid: 460, headCount: 105, avgWeight: 550, timerEnd: null, timerInterval: null, bidHistory: [], adminAdjusted: false },
+  lot4: { currentBid: 380, currentBidder: "", currentBidderID: "", status: "closed", timerRunning: false, startingBid: 380, headCount: 63, avgWeight: 675, timerEnd: null, timerInterval: null, bidHistory: [], adminAdjusted: false },
 };
 
-const TIMER_DURATION = 30; // seconds
+// ---------------------------------------------------------------------------
+// TIMER RULES
+// The first bid starts the clock at TIMER_DURATION seconds. After that, each bid
+// only TOPS UP the clock to a "reset value" (it never cuts time already on the
+// clock). The reset value shrinks as bidding goes on, measured from the first bid:
+//
+//   0 - 15 s     30 s  (full)
+//   15 - 120 s   30 s down to 10 s (straight line)
+//   120 - 240 s  10 s
+//   240 s +       8 s  (floor)
+//
+// So a last-second bid early in a lot buys about 30 s, but late in a lot it only
+// buys 8-10 s. Change the numbers below to tune it.
+// ---------------------------------------------------------------------------
+const TIMER_DURATION = 30;        // seconds on the clock when the first bid lands
+const RESET_FULL_UNTIL = 15;      // seconds into bidding: reset value is still TIMER_DURATION
+const RESET_SHRINK_UNTIL = 120;   // reset value reaches RESET_MID_SECONDS here
+const RESET_MID_SECONDS = 10;
+const RESET_FLOOR_AFTER = 240;    // from here on, the reset value is the floor
+const RESET_FLOOR_SECONDS = 8;
+const REVOKE_MIN_SECONDS = 15;    // after the admin revokes a bid, leave at least this much time
+const MAX_MANUAL_TIMER_SECONDS = 600;  // longest the admin can set the clock to by hand
 
-function startLotTimer(lotId) {
+// What a bid placed `elapsedSec` seconds after the first bid tops the clock up to
+function resetValueFor(elapsedSec) {
+  if (elapsedSec >= RESET_FLOOR_AFTER) return RESET_FLOOR_SECONDS;
+  if (elapsedSec <= RESET_FULL_UNTIL) return TIMER_DURATION;
+  if (elapsedSec >= RESET_SHRINK_UNTIL) return RESET_MID_SECONDS;
+  const progress = (elapsedSec - RESET_FULL_UNTIL) / (RESET_SHRINK_UNTIL - RESET_FULL_UNTIL);
+  return Math.round(TIMER_DURATION - progress * (TIMER_DURATION - RESET_MID_SECONDS));
+}
+
+function elapsedSinceFirstBid(lot) {
+  return lot && lot.biddingStartedAt ? (Date.now() - lot.biddingStartedAt) / 1000 : 0;
+}
+
+// Called on every accepted bid (and after an admin revoke). minSeconds = optional extra floor.
+function startLotTimer(lotId, minSeconds = 0) {
   const lot = lots[lotId];
   if (!lot) return;
+
+  const now = Date.now();
+  if (!lot.biddingStartedAt) lot.biddingStartedAt = now;   // the first bid starts the clock
+
+  const resetTo = resetValueFor((now - lot.biddingStartedAt) / 1000);
+  const onClock = (lot.timerRunning && lot.timerEnd) ? Math.max(0, (lot.timerEnd - now) / 1000) : 0;
+  const newRemaining = Math.max(onClock, resetTo, minSeconds);   // top up, never cut
 
   if (lot.timerInterval) {
     clearInterval(lot.timerInterval);
     lot.timerInterval = null;
   }
 
-  lot.timerEnd = Date.now() + TIMER_DURATION * 1000;
+  lot.timerEnd = now + newRemaining * 1000;
   lot.timerRunning = true;
 
-  console.log(`⏱️ Timer started for ${lotId} — ${TIMER_DURATION} seconds`);
+  console.log(`⏱️ Timer for ${lotId}: ${onClock.toFixed(1)}s on the clock, reset value ${resetTo}s → ${newRemaining.toFixed(1)}s`);
+  io.emit('timerTick', { lotId, remaining: Math.ceil(newRemaining), resetTo });   // show the new time right away
 
   lot.timerInterval = setInterval(() => {
     const remaining = Math.max(0, Math.ceil((lot.timerEnd - Date.now()) / 1000));
-    io.emit('timerTick', { lotId, remaining });
+    io.emit('timerTick', { lotId, remaining, resetTo: resetValueFor(elapsedSinceFirstBid(lot)) });
 
     if (remaining <= 0) {
       clearInterval(lot.timerInterval);
@@ -107,7 +151,7 @@ io.on('connection', (socket) => {
 
     if (lots[lotId].timerRunning && lots[lotId].timerEnd) {
       const remaining = Math.max(0, Math.ceil((lots[lotId].timerEnd - Date.now()) / 1000));
-      socket.emit('timerTick', { lotId, remaining });
+      socket.emit('timerTick', { lotId, remaining, resetTo: resetValueFor(elapsedSinceFirstBid(lots[lotId])) });
       console.log(`Sent timerTick to late joiner: ${remaining}s remaining`);
     }
 
@@ -257,6 +301,7 @@ io.on('connection', (socket) => {
     lots[lotId].status = "closed";
     lots[lotId].timerRunning = false;
     lots[lotId].bidHistory = [];
+    lots[lotId].biddingStartedAt = null; // next first bid starts a fresh clock
     lots[lotId].adminAdjusted = false; // ✅ clear on reset
     console.log(`Broadcasting lotReset for ${lotId}`);
     io.emit('lotReset', { lotId });
@@ -275,6 +320,29 @@ io.on('connection', (socket) => {
 
     console.log(`Broadcasting new bid: $${newBid}`);
     io.emit('bidUpdate', { lotId, currentBid: newBid, name: "", bidderID: "", adminAdjustment: true });
+  });
+
+  // Manual timer override from the control panel: set the live clock to exactly N seconds
+  // (shorter or longer than what is on it now). Only works while a clock is running.
+  socket.on('setTimer', ({ lotId, seconds }) => {
+    const lot = lots[lotId];
+    if (!lot) return;
+    const secs = Math.round(Number(seconds));
+
+    if (!Number.isFinite(secs) || secs < 1 || secs > MAX_MANUAL_TIMER_SECONDS) {
+      socket.emit('timerSetRejected', { lotId, message: `Enter 1 to ${MAX_MANUAL_TIMER_SECONDS} seconds` });
+      return;
+    }
+    if (lot.status !== 'open' || !lot.timerRunning || !lot.timerEnd) {
+      socket.emit('timerSetRejected', { lotId, message: 'No clock is running (it starts with the first bid)' });
+      return;
+    }
+
+    // The running interval reads lot.timerEnd on every tick, so changing it is enough.
+    lot.timerEnd = Date.now() + secs * 1000;
+    io.emit('timerTick', { lotId, remaining: secs, resetTo: resetValueFor(elapsedSinceFirstBid(lot)) });
+    io.emit('timerSet', { lotId, seconds: secs });
+    console.log(`⏱ Admin set the clock on ${lotId} to ${secs}s`);
   });
 
   // Revoke last bid
@@ -298,7 +366,7 @@ io.on('connection', (socket) => {
       lot.currentBidderID = prev.bidderID;
       io.emit('bidUpdate', { lotId, currentBid: prev.amount, name: prev.name, bidderID: prev.bidderID });
       io.emit('bidRevoked', { lotId, currentBid: prev.amount, currentBidder: prev.name });
-      startLotTimer(lotId); // restart timer for the restored bidder
+      startLotTimer(lotId, REVOKE_MIN_SECONDS); // give everyone a fair window after a revoke
       console.log(`↩ Revoked — restored to ${prev.name} at $${prev.amount}`);
     } else {
       // No bids left — back to starting bid with no bidder, stop the timer
@@ -306,6 +374,7 @@ io.on('connection', (socket) => {
       lot.currentBidder = "";
       lot.currentBidderID = "";
       lot.adminAdjusted = false;
+      lot.biddingStartedAt = null; // no bids left: the clock starts fresh with the next first bid
       stopLotTimer(lotId);
       io.emit('bidUpdate', { lotId, currentBid: lot.startingBid, name: "", bidderID: "", hasRealBid: false });
       io.emit('bidRevoked', { lotId, currentBid: lot.startingBid, currentBidder: "" });
